@@ -1,7 +1,7 @@
 {
   "name": "daily-cash-balance-portal",
-  "version": "1.0.0",
-  "description": "Daily Cash Balance Submission & Dashboard API (Google Sheets + Vercel)",
+  "version": "1.1.0",
+  "description": "Daily Cash Balance Submission & Dashboard API with Auto-Create Monthly Sheets",
   "dependencies": {
     "googleapis": "^144.0.0"
   }
