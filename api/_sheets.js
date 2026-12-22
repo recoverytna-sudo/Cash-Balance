@@ -1,21 +1,26 @@
 const { google } = require('googleapis');
 
+const MONTH_SHORT_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
 const MONTH_ALIASES = [
-  ['jan', 'january'],
-  ['feb', 'february'],
-  ['mar', 'march'],
-  ['apr', 'april', 'apirl'],
+  ['january', 'jan'],
+  ['february', 'feb'],
+  ['march', 'mar'],
+  ['april', 'apirl', 'apr'],
   ['may'],
-  ['jun', 'june'],
-  ['jul', 'july'],
-  ['aug', 'august'],
-  ['sep', 'sept', 'september'],
-  ['oct', 'october'],
-  ['nov', 'november'],
-  ['dec', 'december']
+  ['june', 'jun'],
+  ['july', 'jul'],
+  ['august', 'aug'],
+  ['september', 'sept', 'sep'],
+  ['october', 'oct'],
+  ['november', 'nov'],
+  ['december', 'dec']
 ];
 
 const YGN_SUBGROUPS = new Set(['1ST', '2ND', '3RD', '4TH', '5TH', '6TH', '7TH', '8TH', 'PNSR', '']);
+
+// 10:30 AM, 2:30 PM, 5:00 PM as Excel/Google Sheets time fractions
+const SLOT_TIME_VALUES = [10.5 / 24, 14.5 / 24, 17 / 24];
 
 function getAuthClient() {
   const email = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
@@ -25,7 +30,6 @@ function getAuthClient() {
     throw new Error('Missing GOOGLE_SERVICE_ACCOUNT_EMAIL or GOOGLE_PRIVATE_KEY env variables.');
   }
 
-  // Handle escaped newlines and accidental surrounding quotes in Vercel Env
   privateKey = privateKey.replace(/^"|"$/g, '').replace(/\\n/g, '\n');
 
   return new google.auth.JWT({
@@ -36,8 +40,7 @@ function getAuthClient() {
 }
 
 function getSheetsApi() {
-  const auth = getAuthClient();
-  return google.sheets({ version: 'v4', auth });
+  return google.sheets({ version: 'v4', auth: getAuthClient() });
 }
 
 function colToLetter(colIdx) {
@@ -60,6 +63,13 @@ function serialToIsoDate(serial) {
   return `${y}-${m}-${d}`;
 }
 
+function isoDateToSerial(isoDate) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const utc = Date.UTC(y, m - 1, d);
+  const base = Date.UTC(1899, 11, 30);
+  return Math.round((utc - base) / 86400000);
+}
+
 function parseHeaderDate(raw) {
   if (raw === null || raw === undefined || raw === '') return null;
 
@@ -70,7 +80,6 @@ function parseHeaderDate(raw) {
   const str = String(raw).trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
 
-  // Fallback for formatted date strings (e.g., "22-Dec-2026" or "12/22/2026")
   const parsed = new Date(str);
   if (!isNaN(parsed.getTime())) {
     const y = parsed.getFullYear();
@@ -82,17 +91,14 @@ function parseHeaderDate(raw) {
 }
 
 function parseCashValue(raw) {
-  // Empty cell => Not yet submitted (null)
   if (raw === null || raw === undefined || String(raw).trim() === '') {
     return null;
   }
-  // Numeric 0 => Submitted as 0
   if (typeof raw === 'number') {
     return Number.isFinite(raw) ? raw : null;
   }
 
   let s = String(raw).trim().replace(/,/g, '').replace(/\s+/g, '');
-  // Handle typos like "13.062.700" (multiple dots used as thousand separators)
   const dotCount = (s.match(/\./g) || []).length;
   if (dotCount > 1) {
     s = s.replace(/\./g, '');
@@ -110,33 +116,290 @@ function getMyanmarTodayIso() {
   return `${y}-${m}-${d}`;
 }
 
-async function resolveSheetName(sheetsApi, spreadsheetId, dateStr, requestedSheet) {
-  const meta = await sheetsApi.spreadsheets.get({
+function parseSheetMonthYear(title) {
+  const clean = String(title || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  for (let mIdx = 0; mIdx < MONTH_ALIASES.length; mIdx++) {
+    for (const alias of MONTH_ALIASES[mIdx]) {
+      const match = clean.match(new RegExp(`^${alias}(\\d{2}|\\d{4})$`));
+      if (match) {
+        let yr = parseInt(match[1], 10);
+        if (yr < 100) yr += 2000;
+        return { year: yr, month: mIdx + 1 };
+      }
+    }
+  }
+  return null;
+}
+
+function findLatestTemplateSheet(sheetsMeta) {
+  const monthlySheets = sheetsMeta
+    .map((s) => ({
+      sheetId: s.properties.sheetId,
+      title: s.properties.title,
+      columnCount: s.properties.gridProperties?.columnCount || 130,
+      parsed: parseSheetMonthYear(s.properties.title)
+    }))
+    .filter((s) => s.parsed !== null)
+    .sort((a, b) => (b.parsed.year * 12 + b.parsed.month) - (a.parsed.year * 12 + a.parsed.month));
+
+  if (monthlySheets.length > 0) {
+    return monthlySheets[0];
+  }
+
+  // Fallback to first tab if no monthly-named tab exists
+  const first = sheetsMeta[0];
+  if (!first) throw new Error('Spreadsheet has no sheets to use as a template.');
+  return {
+    sheetId: first.properties.sheetId,
+    title: first.properties.title,
+    columnCount: first.properties.gridProperties?.columnCount || 130
+  };
+}
+
+async function autoCreateMonthlySheet(sheetsApi, spreadsheetId, dateStr, sheetsMeta) {
+  const [yearStr, monthStr] = dateStr.split('-');
+  const year = parseInt(yearStr, 10);
+  const month = parseInt(monthStr, 10);
+
+  // Guard against accidental typos in date picker (e.g. year 0002 or 2099)
+  const currentYear = parseInt(getMyanmarTodayIso().slice(0, 4), 10);
+  if (!year || !month || month < 1 || month > 12 || year < 2022 || year > currentYear + 3) {
+    throw new Error(`Invalid date "${dateStr}" for auto-creating a monthly sheet.`);
+  }
+
+  const newSheetName = `${MONTH_SHORT_NAMES[month - 1]}${String(year).slice(-2)}`; // e.g., Jan27
+  const template = findLatestTemplateSheet(sheetsMeta);
+
+  // 1. Find the exact "Total" row in the template sheet so we preserve formulas and bottom notes
+  const colDResp = await sheetsApi.spreadsheets.values.get({
     spreadsheetId,
-    fields: 'sheets.properties.title'
+    range: `'${template.title}'!D1:D150`,
+    valueRenderOption: 'UNFORMATTED_VALUE'
+  });
+  const colDRows = colDResp.data.values || [];
+  let totalRowNum = -1;
+  for (let i = 2; i < colDRows.length; i++) {
+    if (String(colDRows[i]?.[0] || '').trim().toLowerCase() === 'total') {
+      totalRowNum = i + 1; // 1-based row number
+      break;
+    }
+  }
+  const lastDataRow = totalRowNum > 3 ? totalRowNum - 1 : 67;
+
+  // 2. Duplicate the latest monthly sheet at Tab Index 0
+  let newSheetId;
+  let newColCount = template.columnCount;
+  try {
+    const dupResp = await sheetsApi.spreadsheets.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        requests: [
+          {
+            duplicateSheet: {
+              sourceSheetId: template.sheetId,
+              insertSheetIndex: 0,
+              newSheetName
+            }
+          }
+        ]
+      }
+    });
+    const props = dupResp.data.replies[0].duplicateSheet.properties;
+    newSheetId = props.sheetId;
+    newColCount = props.gridProperties?.columnCount || newColCount;
+  } catch (err) {
+    // Handle race condition if another user created the sheet at the exact same second
+    if (/already exists/i.test(err.message || '')) {
+      return { sheetName: newSheetName, autoCreated: false };
+    }
+    throw err;
+  }
+
+  // 3. Configure grid size, Row 1 merged date headers, and date/time number formats
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate(); // 28, 29, 30, or 31
+  const requiredCols = 4 + 31 * 4; // 128 cols (up to DX)
+  const formatRequests = [];
+
+  if (newColCount < requiredCols) {
+    formatRequests.push({
+      appendDimension: {
+        sheetId: newSheetId,
+        dimension: 'COLUMNS',
+        length: requiredCols - newColCount
+      }
+    });
+  }
+
+  // Reset Row 1 merges across E1:DW1
+  formatRequests.push({
+    unmergeCells: {
+      range: {
+        sheetId: newSheetId,
+        startRowIndex: 0,
+        endRowIndex: 1,
+        startColumnIndex: 4,
+        endColumnIndex: 127
+      }
+    }
   });
 
-  const titles = (meta.data.sheets || []).map((s) => s.properties.title);
+  // Merge 3 columns for each day of the new month (E1:G1, I1:K1, ...)
+  for (let day = 1; day <= daysInMonth; day++) {
+    const startCol = 4 + (day - 1) * 4;
+    formatRequests.push({
+      mergeCells: {
+        range: {
+          sheetId: newSheetId,
+          startRowIndex: 0,
+          endRowIndex: 1,
+          startColumnIndex: startCol,
+          endColumnIndex: startCol + 3
+        },
+        mergeType: 'MERGE_ALL'
+      }
+    });
+  }
+
+  // Ensure Row 1 date format (e.g., 1-Jan) & Row 2 time format (10:30 AM)
+  formatRequests.push(
+    {
+      repeatCell: {
+        range: {
+          sheetId: newSheetId,
+          startRowIndex: 0,
+          endRowIndex: 1,
+          startColumnIndex: 4,
+          endColumnIndex: 127
+        },
+        cell: {
+          userEnteredFormat: {
+            numberFormat: { type: 'DATE', pattern: 'd-mmm' }
+          }
+        },
+        fields: 'userEnteredFormat.numberFormat'
+      }
+    },
+    {
+      repeatCell: {
+        range: {
+          sheetId: newSheetId,
+          startRowIndex: 1,
+          endRowIndex: 2,
+          startColumnIndex: 4,
+          endColumnIndex: 127
+        },
+        cell: {
+          userEnteredFormat: {
+            numberFormat: { type: 'TIME', pattern: 'h:mm am/pm' }
+          }
+        },
+        fields: 'userEnteredFormat.numberFormat'
+      }
+    }
+  );
+
+  await sheetsApi.spreadsheets.batchUpdate({
+    spreadsheetId,
+    requestBody: { requests: formatRequests }
+  });
+
+  // 4. Clear old cash balances, old dates, old times, and old Total row cells
+  const clearRanges = [
+    `'${newSheetName}'!E1:DW2`,
+    `'${newSheetName}'!E3:DW${lastDataRow}`
+  ];
+  if (totalRowNum > 0) {
+    clearRanges.push(`'${newSheetName}'!E${totalRowNum}:DW${totalRowNum}`);
+  }
+  await sheetsApi.spreadsheets.values.batchClear({
+    spreadsheetId,
+    requestBody: { ranges: clearRanges }
+  });
+
+  // 5. Populate new month's Row 1 dates, Row 2 times, and Total row SUM formulas
+  const totalWidth = daysInMonth * 4 - 1;
+  const row1Values = new Array(totalWidth).fill('');
+  const row2Values = new Array(totalWidth).fill('');
+  const totalRowValues = new Array(totalWidth).fill('');
+
+  for (let day = 1; day <= daysInMonth; day++) {
+    const offset = (day - 1) * 4;
+    const iso = `${yearStr}-${monthStr}-${String(day).padStart(2, '0')}`;
+    row1Values[offset] = isoDateToSerial(iso);
+
+    row2Values[offset] = SLOT_TIME_VALUES[0];
+    row2Values[offset + 1] = SLOT_TIME_VALUES[1];
+    row2Values[offset + 2] = SLOT_TIME_VALUES[2];
+
+    if (totalRowNum > 0) {
+      const c0 = colToLetter(4 + offset);
+      const c1 = colToLetter(4 + offset + 1);
+      const c2 = colToLetter(4 + offset + 2);
+      totalRowValues[offset] = `=SUM(${c0}3:${c0}${lastDataRow})`;
+      totalRowValues[offset + 1] = `=SUM(${c1}3:${c1}${lastDataRow})`;
+      totalRowValues[offset + 2] = `=SUM(${c2}3:${c2}${lastDataRow})`;
+    }
+  }
+
+  const endColLetter = colToLetter(4 + totalWidth - 1);
+  const updateData = [
+    { range: `'${newSheetName}'!E1:${endColLetter}1`, values: [row1Values] },
+    { range: `'${newSheetName}'!E2:${endColLetter}2`, values: [row2Values] }
+  ];
+  if (totalRowNum > 0) {
+    updateData.push({
+      range: `'${newSheetName}'!E${totalRowNum}:${endColLetter}${totalRowNum}`,
+      values: [totalRowValues]
+    });
+  }
+
+  await sheetsApi.spreadsheets.values.batchUpdate({
+    spreadsheetId,
+    requestBody: {
+      valueInputOption: 'USER_ENTERED',
+      data: updateData
+    }
+  });
+
+  return { sheetName: newSheetName, autoCreated: true, templateUsed: template.title };
+}
+
+async function resolveOrCreateSheet(sheetsApi, spreadsheetId, dateStr, requestedSheet) {
+  const meta = await sheetsApi.spreadsheets.get({
+    spreadsheetId,
+    fields: 'sheets.properties(sheetId,title,gridProperties)'
+  });
+
+  const sheetsMeta = meta.data.sheets || [];
+  const titles = sheetsMeta.map((s) => s.properties.title);
+
   if (requestedSheet && titles.includes(requestedSheet)) {
-    return { sheetName: requestedSheet, allSheets: titles };
+    return { sheetName: requestedSheet, allSheets: titles, autoCreated: false };
   }
 
   const [yearStr, monthStr] = dateStr.split('-');
-  const monthIdx = parseInt(monthStr, 10) - 1;
-  const yy = yearStr.slice(-2);
-  const aliases = MONTH_ALIASES[monthIdx] || [];
+  const targetYear = parseInt(yearStr, 10);
+  const targetMonth = parseInt(monthStr, 10);
 
-  // Match sheet names like Dec26, Dec-26, June26, April25, Dec 26, Dec2026
-  const matched = titles.find((title) => {
-    const clean = title.toLowerCase().replace(/[^a-z0-9]/g, '');
-    return aliases.some((m) => clean === `${m}${yy}` || clean === `${m}${yearStr}`);
+  const matched = sheetsMeta.find((s) => {
+    const parsed = parseSheetMonthYear(s.properties.title);
+    return parsed && parsed.year === targetYear && parsed.month === targetMonth;
   });
 
-  if (!matched) {
-    throw new Error(`No sheet tab found for date ${dateStr}. Available recent tabs: ${titles.slice(0, 10).join(', ')}`);
+  if (matched) {
+    return { sheetName: matched.properties.title, allSheets: titles, autoCreated: false };
   }
 
-  return { sheetName: matched, allSheets: titles };
+  // Not found -> Auto-create the monthly sheet!
+  const created = await autoCreateMonthlySheet(sheetsApi, spreadsheetId, dateStr, sheetsMeta);
+  const updatedTitles = titles.includes(created.sheetName) ? titles : [created.sheetName, ...titles];
+
+  return {
+    sheetName: created.sheetName,
+    allSheets: updatedTitles,
+    autoCreated: created.autoCreated,
+    templateUsed: created.templateUsed
+  };
 }
 
 async function loadDailyData(dateStr, requestedSheet) {
@@ -144,11 +407,20 @@ async function loadDailyData(dateStr, requestedSheet) {
   if (!spreadsheetId) throw new Error('Missing GOOGLE_SHEET_ID env variable.');
 
   const targetDate = dateStr || getMyanmarTodayIso();
-  const sheetsApi = getSheetsApi();
-  const { sheetName, allSheets } = await resolveSheetName(sheetsApi, spreadsheetId, targetDate, requestedSheet);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+    throw new Error('Invalid date format. Expected YYYY-MM-DD.');
+  }
 
-  // Read A1:EA80 in one fast API call
-  const range = `'${sheetName}'!A1:EA80`;
+  const sheetsApi = getSheetsApi();
+  const { sheetName, allSheets, autoCreated, templateUsed } = await resolveOrCreateSheet(
+    sheetsApi,
+    spreadsheetId,
+    targetDate,
+    requestedSheet
+  );
+
+  // Read A1:EA100 in one API call
+  const range = `'${sheetName}'!A1:EA100`;
   const resp = await sheetsApi.spreadsheets.values.get({
     spreadsheetId,
     range,
@@ -160,7 +432,7 @@ async function loadDailyData(dateStr, requestedSheet) {
     throw new Error(`Sheet "${sheetName}" appears empty or invalid.`);
   }
 
-  // 1. Detect all date columns in Row 1
+  // 1. Detect date columns in Row 1
   const row1 = rows[0] || [];
   const availableDates = [];
   let dateColIndex = -1;
@@ -189,12 +461,11 @@ async function loadDailyData(dateStr, requestedSheet) {
     const colD = String(row[3] || '').trim();
 
     if (colD.toLowerCase() === 'total') break;
-    if (!colD) continue; // Skip blank divider row (e.g. Row 55)
+    if (!colD) continue;
 
     const isClosed = colA.toLowerCase() === 'close';
     const isBilling = /^billing/i.test(colD);
 
-    // Normalize YGN branches where Col C is blank or route group (1st, 2nd, 3rd, 4th, 8th, PNSR)
     let city = colC;
     let subGroup = '';
     if (!isBilling && YGN_SUBGROUPS.has(colC.toUpperCase())) {
@@ -209,7 +480,7 @@ async function loadDailyData(dateStr, requestedSheet) {
     const slot2 = parseCashValue(row[dateColIndex + 2]);
 
     branches.push({
-      rowNumber: r + 1, // 1-based Google Sheet row
+      rowNumber: r + 1,
       showroom: colD,
       city: city.trim(),
       rawCity: colC,
@@ -218,12 +489,14 @@ async function loadDailyData(dateStr, requestedSheet) {
       note: colA,
       isClosed,
       isBilling,
-      slots: [slot0, slot1, slot2] // [10:30 AM, 2:30 PM, 5:00 PM]
+      slots: [slot0, slot1, slot2]
     });
   }
 
   return {
     sheetName,
+    autoCreated,
+    templateUsed: templateUsed || null,
     date: targetDate,
     dateColIndex,
     slotColumns: [
@@ -276,6 +549,7 @@ async function updateCashCell({ date, slotIndex, showroom, amount, sheet }) {
   return {
     success: true,
     sheetName: data.sheetName,
+    autoCreated: data.autoCreated,
     date: data.date,
     showroom: branch.showroom,
     city: branch.city,
@@ -294,7 +568,7 @@ function setCors(res) {
 
 function checkApiKey(req) {
   const configuredKey = process.env.PORTAL_API_KEY;
-  if (!configuredKey) return true; // Optional security key
+  if (!configuredKey) return true;
   return req.headers['x-api-key'] === configuredKey;
 }
 
